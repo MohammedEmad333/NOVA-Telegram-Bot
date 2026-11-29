@@ -711,9 +711,10 @@ class ProgressReporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             (folder / "ready.mp4").write_bytes(b"x" * 512)
-            with patch.object(bot, "message", return_value={"message_id": 99}):
+            with patch.object(bot, "message", return_value={"message_id": 99}), \
+                 patch.object(bot, "api_call"):
                 reporter = bot.ProgressReporter(10, folder)
-            reporter.set_stage("upload")
+                reporter.set_stage("upload")
             output = reporter._text()
         self.assertIn("جاري الإرسال إلى تيليجرام", output)
         self.assertIn("لا تتوفر نسبة رفع دقيقة", output)
