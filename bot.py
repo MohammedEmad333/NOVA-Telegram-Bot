@@ -49,7 +49,8 @@ def allowed_ids():
 
 
 def admin_ids():
-    return {int(item.strip()) for item in ADMIN_RAW.split(",") if item.strip().isdigit()}
+    raw = ADMIN_RAW or ALLOWED_RAW.split(",")[0].strip()
+    return {int(item.strip()) for item in raw.split(",") if item.strip().isdigit()}
 
 
 def parse_mega_file_url(value):
