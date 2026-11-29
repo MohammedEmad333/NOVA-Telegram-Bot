@@ -532,6 +532,10 @@ class SecurityTests(unittest.TestCase):
             self.assertIn("ملغاة: 1", output)
             self.assertIn("المساحة المتاحة", output)
 
+    def test_admin_defaults_to_first_allowed_user_when_admin_env_is_empty(self):
+        with patch.object(bot, "ALLOWED_RAW", "10,20"), patch.object(bot, "ADMIN_RAW", ""):
+            self.assertEqual(bot.admin_ids(), {10})
+
     def test_non_admin_cannot_access_stats(self):
         with patch.object(bot, "ALLOWED_RAW", "10,20"), \
              patch.object(bot, "ADMIN_RAW", "10"), \
