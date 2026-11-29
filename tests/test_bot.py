@@ -682,12 +682,13 @@ class ProgressReporterTests(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            (folder / "partial.mp4").write_bytes(b"x" * 512)
-            reporter = bot.ProgressReporter(10, folder)
-            reporter.set_total(1024)
+            (folder / "partial.mp4").write_bytes(b"x" * (512 * 1024))
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, folder)
+            reporter.set_total(1024 * 1024)
             output = reporter._text()
         self.assertIn("50.0%", output)
-        self.assertIn("0.0 / 0.0 MB", output)
+        self.assertIn("0.5 / 1.0 MB", output)
         self.assertIn("السرعة:", output)
         self.assertIn("الوقت المتبقي التقريبي:", output)
 
@@ -697,7 +698,8 @@ class ProgressReporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             (folder / "partial.mp4").write_bytes(b"x" * 512)
-            reporter = bot.ProgressReporter(10, folder)
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, folder)
             output = reporter._text()
         self.assertIn("تم تنزيل:", output)
         self.assertIn("النسبة والوقت المتبقي غير متاحين", output)
@@ -709,7 +711,8 @@ class ProgressReporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             (folder / "ready.mp4").write_bytes(b"x" * 512)
-            reporter = bot.ProgressReporter(10, folder)
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, folder)
             reporter.set_stage("upload")
             output = reporter._text()
         self.assertIn("جاري الإرسال إلى تيليجرام", output)
@@ -720,8 +723,8 @@ class ProgressReporterTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
-            reporter = bot.ProgressReporter(10, Path(directory))
-            reporter.message_id = 99
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, Path(directory))
             with patch.object(bot, "api_call") as api:
                 reporter.update(force=True)
         api.assert_called_once()
