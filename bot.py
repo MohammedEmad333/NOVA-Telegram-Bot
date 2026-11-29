@@ -617,6 +617,7 @@ def download_mega(url, folder):
             raise ValueError("ملف MEGA فارغ أو غير صالح.")
         if file_size > MAX_BYTES:
             raise ValueError(f"حجم ملف MEGA يتجاوز حد NOVA البالغ {MAX_MB} MB.")
+        set_progress_total(file_size)
 
         key_words = base64_to_a32(encoded_key)
         if len(key_words) != 8:
@@ -782,6 +783,8 @@ def download_youtube(url, folder):
     if audio_url and not permitted_media_url(audio_url):
         raise ValueError("لم يتم العثور على رابط صوت صالح.")
     estimated = int(metadata.get("video_bytes") or 0) + int(metadata.get("audio_bytes") or 0)
+    if estimated > 0:
+        set_progress_total(estimated)
     if estimated > 0 and estimated > MAX_BYTES:
         raise ValueError(f"حجم الفيديو يتجاوز حد الإرسال البالغ {MAX_MB} MB.")
 
@@ -1046,6 +1049,8 @@ def download_x_status(url, folder):
         try:
             with urlopen(request, timeout=45) as response, output.open("wb") as target:
                 declared = response.headers.get("Content-Length")
+                if declared and declared.isdigit():
+                    set_progress_total(int(declared))
                 if declared and declared.isdigit() and int(declared) > MAX_BYTES:
                     raise ValueError(f"حجم فيديو X يتجاوز حد {MAX_MB}MB.")
                 while True:
@@ -1373,14 +1378,156 @@ def send_audio(chat_id, path):
         raise
 
 
+ACTIVE_PROGRESS = None
+
+
+def set_progress_total(total):
+    if ACTIVE_PROGRESS is not None:
+        ACTIVE_PROGRESS.set_total(total)
+
+
+class ProgressReporter:
+    """Edit one Telegram message with measured on-disk download progress."""
+
+    def __init__(self, chat_id, folder):
+        self.chat_id = chat_id
+        self.folder = folder
+        self.message_id = None
+        self.stage = "download"
+        self.total_bytes = None
+        self.started = time.monotonic()
+        self.last_edit = 0.0
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.lock = threading.Lock()
+        try:
+            sent = message(chat_id, "NOVA 🎬\nجارٍ تجهيز التحميل وبدء قياس التقدم…")
+            self.message_id = (sent or {}).get("message_id")
+        except (OSError, RuntimeError, ValueError):
+            LOG.warning("Could not create NOVA progress message")
+
+    def set_total(self, total):
+        try:
+            value = int(total)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if value > 0:
+            with self.lock:
+                self.total_bytes = value
+
+    def set_stage(self, stage):
+        with self.lock:
+            self.stage = stage
+        self.update(force=True)
+
+    def start(self):
+        self.thread = threading.Thread(
+            target=self._monitor, name="nova-progress", daemon=True
+        )
+        self.thread.start()
+
+    def _folder_size(self):
+        total = 0
+        try:
+            for item in self.folder.rglob("*"):
+                if item.is_file():
+                    try:
+                        total += item.stat().st_size
+                    except FileNotFoundError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    @staticmethod
+    def _duration(seconds):
+        seconds = max(0, int(seconds))
+        return f"{seconds // 3600:02d}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
+
+    def _text(self, final=None, detail=None):
+        elapsed = max(time.monotonic() - self.started, 0.001)
+        size = self._folder_size()
+        with self.lock:
+            stage = self.stage
+            expected = self.total_bytes
+
+        if final == "success":
+            return "NOVA 🎬\nاكتمل التحميل والإرسال بنجاح ✅"
+        if final == "failed":
+            return "NOVA 🎬\nتعذّر إكمال الطلب ❌\n" + (detail or "حدث خطأ أثناء المعالجة.")
+
+        if stage == "upload":
+            return (
+                "NOVA 🎬 | جاري الإرسال إلى تيليجرام\n"
+                + f"حجم الملف: {size / (1024 ** 2):.1f} MB\n"
+                + "يتم الإرسال عبر خادم Telegram المحلي. لا تتوفر نسبة رفع دقيقة من واجهة API الحالية.\n"
+                + "الوقت المنقضي: " + self._duration(elapsed)
+            )
+
+        lines = ["NOVA 🎬 | جاري تحميل المصدر"]
+        if expected and expected > 0:
+            percent = min(100.0, size * 100.0 / expected)
+            filled = min(10, max(0, int(percent // 10)))
+            lines.append("[" + "█" * filled + "░" * (10 - filled) + f"] {percent:.1f}%")
+            lines.append(f"الحجم: {size / (1024 ** 2):.1f} / {expected / (1024 ** 2):.1f} MB")
+            if size > 0:
+                average = size / elapsed
+                remaining = max(0.0, (expected - size) / max(average, 1.0))
+                lines.append(f"السرعة: {average / (1024 ** 2):.2f} MB/s")
+                lines.append("الوقت المتبقي التقريبي: " + self._duration(remaining))
+        else:
+            lines.append(f"تم تنزيل: {size / (1024 ** 2):.1f} MB")
+            lines.append("النسبة والوقت المتبقي غير متاحين لأن المصدر لا يعلن الحجم الكلي.")
+            if size > 0:
+                lines.append(f"متوسط السرعة: {size / elapsed / (1024 ** 2):.2f} MB/s")
+        lines.append("الوقت المنقضي: " + self._duration(elapsed))
+        return "\n".join(lines)
+
+    def update(self, force=False, final=None, detail=None):
+        if self.message_id is None:
+            return
+        now = time.monotonic()
+        if not force and now - self.last_edit < 2.5:
+            return
+        text_value = self._text(final=final, detail=detail)
+        try:
+            api_call("editMessageText", {
+                "chat_id": self.chat_id,
+                "message_id": self.message_id,
+                "text": text_value,
+            }, timeout=15)
+            self.last_edit = now
+        except TelegramApiError as exc:
+            if exc.status not in (400, 403, 404):
+                LOG.warning("Progress message update failed (HTTP %d)", exc.status)
+        except (OSError, RuntimeError, ValueError):
+            LOG.warning("Progress message update failed")
+
+    def _monitor(self):
+        while not self.stop_event.wait(2.5):
+            self.update()
+
+    def finish(self, succeeded, detail=None):
+        self.stop_event.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=1)
+        self.update(force=True, final="success" if succeeded else "failed", detail=detail)
+
+
 def process_media_job(chat_id, url):
-    """Run one persisted media job and clean its temporary files."""
-    safe_send(chat_id, "بدأ تنفيذ طلبك الآن. يتم تنزيل الملف ثم إرساله…")
+    """Run one persisted media job, publish live progress, and clean temporary files."""
+    global ACTIVE_PROGRESS
     folder = None
+    reporter = None
     download_started = time.monotonic()
     source = "unknown"
+    succeeded = False
+    failure_message = None
     try:
         folder = Path(tempfile.mkdtemp(prefix="nova-", dir=str(WORKDIR)))
+        reporter = ProgressReporter(chat_id, folder)
+        ACTIVE_PROGRESS = reporter
+        reporter.start()
         host = (urlsplit(url).hostname or "").lower()
         is_mega = host in MEGA_HOSTS
         is_soundcloud = host == "soundcloud.com" or host.endswith(".soundcloud.com")
@@ -1388,30 +1535,18 @@ def process_media_job(chat_id, url):
             source = "mega"
             LOG.info("Media download started (source=%s)", source)
             file_path = download_mega(url, folder)
-            log_download_complete(source, file_path, download_started)
-            send_video(chat_id, file_path)
-            safe_send(chat_id, "اكتمل إرسال ملف MEGA ✅")
         elif is_soundcloud:
             source = "soundcloud"
             LOG.info("Media download started (source=%s)", source)
             file_path = download_audio(url, folder)
-            log_download_complete(source, file_path, download_started)
-            send_audio(chat_id, file_path)
-            safe_send(chat_id, "اكتمل إرسال الصوت ✅")
         elif is_x_broadcast_url(url):
             source = "x_broadcast"
             LOG.info("Media download started (source=%s)", source)
             file_path = download_x_broadcast(url, folder)
-            log_download_complete(source, file_path, download_started)
-            send_video(chat_id, file_path)
-            safe_send(chat_id, "اكتمل إرسال تسجيل البث ✅")
         elif x_status_id(url):
             source = "x_post"
             LOG.info("Media download started (source=%s)", source)
             file_path = download_x_status(url, folder)
-            log_download_complete(source, file_path, download_started)
-            send_video(chat_id, file_path)
-            safe_send(chat_id, "اكتمل إرسال فيديو X ✅")
         else:
             if host == "youtube.com" or host.endswith(".youtube.com") or host == "youtu.be":
                 source = "youtube"
@@ -1421,24 +1556,31 @@ def process_media_job(chat_id, url):
                 source = "yt_dlp"
                 LOG.info("Media download started (source=%s)", source)
                 file_path = download(url, folder)
-            log_download_complete(source, file_path, download_started)
+
+        log_download_complete(source, file_path, download_started)
+        reporter.set_stage("upload")
+        if source == "soundcloud":
+            send_audio(chat_id, file_path)
+        else:
             send_video(chat_id, file_path)
-            safe_send(chat_id, "اكتمل إرسال الفيديو ✅")
+        succeeded = True
         return True
     except ValueError as exc:
+        failure_message = str(exc)
         LOG.warning("Media download/send stopped (source=%s, seconds=%.2f, reason=%s)",
                     source, time.monotonic() - download_started, type(exc).__name__)
-        safe_send(chat_id, str(exc))
         return False
     except Exception as exc:
+        failure_message = "حدث خطأ أثناء التحميل أو الإرسال. جرّب مرة أخرى لاحقًا."
         LOG.exception("Download/send failure (source=%s, seconds=%.2f): %s",
                       source, time.monotonic() - download_started, type(exc).__name__)
-        safe_send(chat_id, "حدث خطأ أثناء التحميل أو الإرسال. جرّب مرة أخرى لاحقًا.")
         return False
     finally:
+        ACTIVE_PROGRESS = None
+        if reporter is not None:
+            reporter.finish(succeeded, failure_message)
         if folder is not None:
             shutil.rmtree(folder, ignore_errors=True)
-
 
 def queue_worker():
     """Process persisted jobs sequentially; interrupted jobs are retried at startup."""

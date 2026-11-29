@@ -676,5 +676,62 @@ class SecurityTests(unittest.TestCase):
             notify.assert_called_once()
 
 
+class ProgressReporterTests(unittest.TestCase):
+    def test_progress_message_shows_measured_percentage_and_speed(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "partial.mp4").write_bytes(b"x" * (512 * 1024))
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, folder)
+            reporter.set_total(1024 * 1024)
+            output = reporter._text()
+        self.assertIn("50.0%", output)
+        self.assertIn("0.5 / 1.0 MB", output)
+        self.assertIn("السرعة:", output)
+        self.assertIn("الوقت المتبقي التقريبي:", output)
+
+    def test_progress_message_does_not_invent_percentage_without_total(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "partial.mp4").write_bytes(b"x" * 512)
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, folder)
+            output = reporter._text()
+        self.assertIn("تم تنزيل:", output)
+        self.assertIn("النسبة والوقت المتبقي غير متاحين", output)
+        self.assertNotIn("%", output)
+
+    def test_progress_message_shows_upload_stage_without_fake_upload_percent(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "ready.mp4").write_bytes(b"x" * 512)
+            with patch.object(bot, "message", return_value={"message_id": 99}), \
+                 patch.object(bot, "api_call"):
+                reporter = bot.ProgressReporter(10, folder)
+                reporter.set_stage("upload")
+            output = reporter._text()
+        self.assertIn("جاري الإرسال إلى تيليجرام", output)
+        self.assertIn("لا تتوفر نسبة رفع دقيقة", output)
+        self.assertNotIn("%", output)
+
+    def test_progress_update_edits_the_existing_telegram_message(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, Path(directory))
+            with patch.object(bot, "api_call") as api:
+                reporter.update(force=True)
+        api.assert_called_once()
+        self.assertEqual(api.call_args.args[0], "editMessageText")
+        self.assertEqual(api.call_args.args[1]["message_id"], 99)
+
+
 if __name__ == "__main__":
     unittest.main()
