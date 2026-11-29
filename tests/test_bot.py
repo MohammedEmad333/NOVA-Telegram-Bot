@@ -777,11 +777,11 @@ class LocalUploadStatusTests(unittest.TestCase):
                  patch.object(bot, "UPLOAD_TIMEOUT", 1800):
                 reporter = bot.ProgressReporter(10, Path(directory))
                 reporter.set_stage("upload")
-            output = reporter._text()
-        self.assertIn("خادم Telegram المحلي يعالج الملف من القرص", output)
-        self.assertIn("لا يكشف عدد البايتات المقروءة", output)
-        self.assertIn("الوقت منذ بدء الإرسال:", output)
-        self.assertIn("المهلة المتبقية:", output)
+                output = reporter._text()
+                self.assertIn("خادم Telegram المحلي يعالج الملف من القرص", output)
+                self.assertIn("لا يكشف عدد البايتات المقروءة", output)
+                self.assertIn("الوقت منذ بدء الإرسال:", output)
+                self.assertIn("المهلة المتبقية:", output)
 
 
 if __name__ == "__main__":
