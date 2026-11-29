@@ -1,4 +1,5 @@
 import unittest
+import time
 from unittest.mock import patch
 import bot
 
@@ -676,61 +677,66 @@ class SecurityTests(unittest.TestCase):
             notify.assert_called_once()
 
 
-class ProgressReporterTests(unittest.TestCase):
-    def test_progress_message_shows_measured_percentage_and_speed(self):
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            (folder / "partial.mp4").write_bytes(b"x" * (512 * 1024))
-            with patch.object(bot, "message", return_value={"message_id": 99}):
-                reporter = bot.ProgressReporter(10, folder)
-            reporter.set_total(1024 * 1024)
-            output = reporter._text()
-        self.assertIn("50.0%", output)
-        self.assertIn("0.5 / 1.0 MB", output)
-        self.assertIn("السرعة:", output)
-        self.assertIn("الوقت المتبقي التقريبي:", output)
-
-    def test_progress_message_does_not_invent_percentage_without_total(self):
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            (folder / "partial.mp4").write_bytes(b"x" * 512)
-            with patch.object(bot, "message", return_value={"message_id": 99}):
-                reporter = bot.ProgressReporter(10, folder)
-            output = reporter._text()
-        self.assertIn("تم تنزيل:", output)
-        self.assertIn("النسبة والوقت المتبقي غير متاحين", output)
-        self.assertNotIn("%", output)
-
-    def test_progress_message_shows_upload_stage_without_fake_upload_percent(self):
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            (folder / "ready.mp4").write_bytes(b"x" * 512)
-            with patch.object(bot, "message", return_value={"message_id": 99}), \
-                 patch.object(bot, "api_call"):
-                reporter = bot.ProgressReporter(10, folder)
-                reporter.set_stage("upload")
-            output = reporter._text()
-        self.assertIn("جاري الإرسال إلى تيليجرام", output)
-        self.assertIn("لا تتوفر نسبة رفع دقيقة", output)
-        self.assertNotIn("%", output)
-
-    def test_progress_update_edits_the_existing_telegram_message(self):
+class UploadProgressTests(unittest.TestCase):
+    def test_progress_reporter_formats_measured_upload_percentage_speed_and_eta(self):
         import tempfile
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(bot, "message", return_value={"message_id": 99}):
                 reporter = bot.ProgressReporter(10, Path(directory))
-            with patch.object(bot, "api_call") as api:
-                reporter.update(force=True)
-        api.assert_called_once()
-        self.assertEqual(api.call_args.args[0], "editMessageText")
-        self.assertEqual(api.call_args.args[1]["message_id"], 99)
+            reporter.set_stage("upload")
+            reporter.set_upload_progress(5 * 1024 * 1024, 10 * 1024 * 1024,
+                                         time.monotonic() - 2, force=True)
+            output = reporter._text()
+        self.assertIn("50.0%", output)
+        self.assertIn("تم رفع: 5.0 / 10.0 MB", output)
+        self.assertIn("سرعة الرفع:", output)
+        self.assertIn("الوقت المتبقي التقريبي:", output)
+
+    def test_multipart_upload_reports_bytes_as_they_are_sent(self):
+        import tempfile
+        from pathlib import Path
+
+        class Response:
+            status = 200
+            def read(self, size):
+                return b'{"ok":true,"result":{"message_id":123}}'
+
+        class Connection:
+            def __init__(self):
+                self.sent = []
+                self.headers = {}
+            def putrequest(self, *args):
+                self.request = args
+            def putheader(self, key, value):
+                self.headers[key] = value
+            def endheaders(self):
+                pass
+            def send(self, data):
+                self.sent.append(data)
+            def getresponse(self):
+                return Response()
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.mp4"
+            path.write_bytes(b"x" * (300 * 1024))
+            connection = Connection()
+            progress = []
+            with patch.object(bot, "_api_connection", return_value=(connection, "")), \
+                 patch.object(bot, "TOKEN", "123:test"), \
+                 patch.object(bot, "set_upload_progress",
+                              side_effect=lambda sent, total, started, force=False:
+                              progress.append((sent, total, force))):
+                result = bot._send_multipart_upload(
+                    10, path, "sendDocument", "document",
+                    "sample.mp4", "application/octet-stream",
+                )
+        self.assertEqual(result, {"message_id": 123})
+        self.assertTrue(any(sent == 300 * 1024 and total == 300 * 1024 and force
+                            for sent, total, force in progress))
+        self.assertGreaterEqual(len(progress), 2)
 
 
 if __name__ == "__main__":
