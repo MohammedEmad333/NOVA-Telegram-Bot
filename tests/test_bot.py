@@ -428,6 +428,81 @@ class SecurityTests(unittest.TestCase):
             bot.finish_job(first["job_id"], True)
             self.assertEqual(bot.claim_next_job()["update_id"], 101)
 
+    def test_cancel_command_cancels_only_own_pending_job(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(bot, "QUEUE_DB_PATH", Path(directory) / "queue.sqlite3"), \
+             patch.object(bot, "ALLOWED_RAW", "10,20"), \
+             patch.object(bot, "safe_send") as notify:
+            bot.init_queue_db()
+            first = bot.enqueue_job(1, 10, 10, "https://x.com/a/status/1234567890")
+            other = bot.enqueue_job(2, 20, 20, "https://x.com/b/status/1234567891")
+            bot.handle({"update_id": 3, "message": {
+                "from": {"id": 10}, "chat": {"id": 10, "type": "private"},
+                "text": "/cancel " + str(other["job_id"]),
+            }})
+            self.assertIn("لم أجد طلبًا", notify.call_args.args[1])
+            result = bot.cancel_pending_job(10, first["job_id"])
+            self.assertTrue(result["cancelled"])
+            self.assertEqual(result["job_id"], first["job_id"])
+            connection = bot.queue_connection()
+            try:
+                status = connection.execute(
+                    "SELECT status FROM queue_jobs WHERE id=?", (first["job_id"],)
+                ).fetchone()["status"]
+                cancelled_by = connection.execute(
+                    "SELECT user_id FROM queue_cancellations WHERE job_id=?",
+                    (first["job_id"],),
+                ).fetchone()["user_id"]
+            finally:
+                connection.close()
+            self.assertEqual(status, "failed")
+            self.assertEqual(cancelled_by, 10)
+            self.assertEqual(bot.claim_next_job()["id"], other["job_id"])
+
+    def test_cancel_command_defaults_to_oldest_pending_and_rejects_processing(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(bot, "QUEUE_DB_PATH", Path(directory) / "queue.sqlite3"):
+            bot.init_queue_db()
+            first = bot.enqueue_job(1, 10, 10, "https://x.com/a/status/1234567890")
+            second = bot.enqueue_job(2, 10, 10, "https://x.com/a/status/1234567891")
+            active = bot.claim_next_job()
+            self.assertEqual(active["id"], first["job_id"])
+            result = bot.cancel_pending_job(10)
+            self.assertTrue(result["cancelled"])
+            self.assertEqual(result["job_id"], second["job_id"])
+            result = bot.cancel_pending_job(10, first["job_id"])
+            self.assertFalse(result["cancelled"])
+            self.assertEqual(result["reason"], "processing")
+
+    def test_cancel_rejects_completed_or_missing_jobs(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(bot, "QUEUE_DB_PATH", Path(directory) / "queue.sqlite3"):
+            bot.init_queue_db()
+            job = bot.enqueue_job(1, 10, 10, "https://x.com/a/status/1234567890")
+            bot.claim_next_job()
+            bot.finish_job(job["job_id"], True)
+            self.assertEqual(
+                bot.cancel_pending_job(10, job["job_id"])["reason"], "not_pending"
+            )
+            self.assertEqual(
+                bot.cancel_pending_job(10, 999)["reason"], "not_found"
+            )
+
+    def test_cancel_command_shows_safe_usage_for_bad_arguments(self):
+        with patch.object(bot, "ALLOWED_RAW", "10"), \
+             patch.object(bot, "safe_send") as notify:
+            bot.handle({"message": {
+                "from": {"id": 10}, "chat": {"id": 10, "type": "private"},
+                "text": "/cancel abc",
+            }})
+        self.assertIn("طريقة الاستخدام", notify.call_args.args[1])
+
     def test_queue_enforces_global_and_per_user_limits(self):
         import tempfile
         from pathlib import Path
