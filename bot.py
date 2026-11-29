@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 LOG = logging.getLogger("nova")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 ALLOWED_RAW = os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
-ADMIN_RAW = os.environ.get("TELEGRAM_ADMIN_USER_IDS", ALLOWED_RAW.split(",")[0].strip())
+ADMIN_RAW = os.environ.get("TELEGRAM_ADMIN_USER_IDS") or ALLOWED_RAW.split(",")[0].strip()
 CLOUD_API_BASE_URL = "https://api.telegram.org"
 API_BASE_URL = os.environ.get("TELEGRAM_API_BASE_URL", CLOUD_API_BASE_URL).rstrip("/")
 LOCAL_API_MODE = os.environ.get("TELEGRAM_LOCAL_API", "false").strip().lower() in (
