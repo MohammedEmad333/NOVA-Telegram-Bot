@@ -1274,8 +1274,8 @@ def _api_connection(timeout):
     return connection, base_path
 
 
-def _send_multipart_cloud(chat_id, path, method, field, filename, content_type):
-    """Stream a file to the standard cloud Bot API without loading it into RAM."""
+def _send_multipart_upload(chat_id, path, method, field, filename, content_type):
+    """Stream a file to the configured Bot API and report measured bytes sent."""
     boundary = "nova_boundary_8d7e6f21"
     head = (
         "--" + boundary + "\r\n"
@@ -1286,17 +1286,23 @@ def _send_multipart_cloud(chat_id, path, method, field, filename, content_type):
         "Content-Type: " + content_type + "\r\n\r\n"
     ).encode()
     tail = ("\r\n--" + boundary + "--\r\n").encode()
-    conn, base_path = _api_connection(timeout=180)
+    file_size = path.stat().st_size
+    conn, base_path = _api_connection(timeout=UPLOAD_TIMEOUT)
     try:
         conn.putrequest("POST", base_path + "/bot" + TOKEN + "/" + method)
         conn.putheader("Content-Type", "multipart/form-data; boundary=" + boundary)
-        conn.putheader("Content-Length", str(len(head) + path.stat().st_size + len(tail)))
+        conn.putheader("Content-Length", str(len(head) + file_size + len(tail)))
         conn.endheaders()
         conn.send(head)
+        sent = 0
+        started = time.monotonic()
         with path.open("rb") as source:
             while data := source.read(256 * 1024):
                 conn.send(data)
+                sent += len(data)
+                set_upload_progress(sent, file_size, started)
         conn.send(tail)
+        set_upload_progress(file_size, file_size, started, force=True)
         response = conn.getresponse()
         payload = response.read(8192)
         result = json.loads(payload)
@@ -1305,6 +1311,11 @@ def _send_multipart_cloud(chat_id, path, method, field, filename, content_type):
         return result.get("result")
     finally:
         conn.close()
+
+
+def _send_multipart_cloud(chat_id, path, method, field, filename, content_type):
+    """Backward-compatible wrapper for the standard Bot API upload path."""
+    return _send_multipart_upload(chat_id, path, method, field, filename, content_type)
 
 
 def _send_local_file(chat_id, path, method, field):
@@ -1336,13 +1347,10 @@ def send_video(chat_id, path):
     started = time.monotonic()
     size = path.stat().st_size
     try:
-        if LOCAL_API_MODE:
-            result = _send_local_file(chat_id, path, "sendDocument", "document")
-        else:
-            result = _send_multipart_cloud(
-                chat_id, path, "sendDocument", "document",
-                "nova" + path.suffix.lower(), "application/octet-stream",
-            )
+        result = _send_multipart_upload(
+            chat_id, path, "sendDocument", "document",
+            "nova" + path.suffix.lower(), "application/octet-stream",
+        )
         elapsed = max(time.monotonic() - started, 0.001)
         LOG.info("Telegram video upload complete (bytes=%d, seconds=%.2f, Mbps=%.2f, api=%s)",
                  size, elapsed, size * 8 / elapsed / 1_000_000,
@@ -1360,12 +1368,9 @@ def send_audio(chat_id, path):
     started = time.monotonic()
     size = path.stat().st_size
     try:
-        if LOCAL_API_MODE:
-            result = _send_local_file(chat_id, path, "sendAudio", "audio")
-        else:
-            result = _send_multipart_cloud(
-                chat_id, path, "sendAudio", "audio", "nova.mp3", "audio/mpeg",
-            )
+        result = _send_multipart_upload(
+            chat_id, path, "sendAudio", "audio", "nova.mp3", "audio/mpeg",
+        )
         elapsed = max(time.monotonic() - started, 0.001)
         LOG.info("Telegram audio upload complete (bytes=%d, seconds=%.2f, Mbps=%.2f, api=%s)",
                  size, elapsed, size * 8 / elapsed / 1_000_000,
@@ -1386,6 +1391,11 @@ def set_progress_total(total):
         ACTIVE_PROGRESS.set_total(total)
 
 
+def set_upload_progress(sent, total, started, force=False):
+    if ACTIVE_PROGRESS is not None:
+        ACTIVE_PROGRESS.set_upload_progress(sent, total, started, force=force)
+
+
 class ProgressReporter:
     """Edit one Telegram message with measured on-disk download progress."""
 
@@ -1395,6 +1405,10 @@ class ProgressReporter:
         self.message_id = None
         self.stage = "download"
         self.total_bytes = None
+        self.upload_sent = 0
+        self.upload_total = None
+        self.upload_started = None
+        self.upload_speed = 0.0
         self.started = time.monotonic()
         self.last_edit = 0.0
         self.stop_event = threading.Event()
@@ -1414,6 +1428,15 @@ class ProgressReporter:
         if value > 0:
             with self.lock:
                 self.total_bytes = value
+
+    def set_upload_progress(self, sent, total, started, force=False):
+        with self.lock:
+            self.upload_sent = max(0, int(sent))
+            self.upload_total = max(1, int(total))
+            self.upload_started = started
+            elapsed = max(time.monotonic() - started, 0.001)
+            self.upload_speed = self.upload_sent / elapsed
+        self.update(force=force)
 
     def set_stage(self, stage):
         with self.lock:
@@ -1450,6 +1473,10 @@ class ProgressReporter:
         with self.lock:
             stage = self.stage
             expected = self.total_bytes
+            upload_sent = self.upload_sent
+            upload_total = self.upload_total
+            upload_started = self.upload_started
+            upload_speed = self.upload_speed
 
         if final == "success":
             return "NOVA 🎬\nاكتمل التحميل والإرسال بنجاح ✅"
@@ -1457,12 +1484,20 @@ class ProgressReporter:
             return "NOVA 🎬\nتعذّر إكمال الطلب ❌\n" + (detail or "حدث خطأ أثناء المعالجة.")
 
         if stage == "upload":
-            return (
-                "NOVA 🎬 | جاري الإرسال إلى تيليجرام\n"
-                + f"حجم الملف: {size / (1024 ** 2):.1f} MB\n"
-                + "يتم الإرسال عبر خادم Telegram المحلي. لا تتوفر نسبة رفع دقيقة من واجهة API الحالية.\n"
-                + "الوقت المنقضي: " + self._duration(elapsed)
-            )
+            lines = ["NOVA 🎬 | جاري الإرسال إلى تيليجرام"]
+            if upload_total and upload_started is not None:
+                percent = min(100.0, upload_sent * 100.0 / upload_total)
+                filled = min(10, max(0, int(percent // 10)))
+                lines.append("[" + "█" * filled + "░" * (10 - filled) + f"] {percent:.1f}%")
+                lines.append(f"تم رفع: {upload_sent / (1024 ** 2):.1f} / {upload_total / (1024 ** 2):.1f} MB")
+                if upload_speed > 0:
+                    remaining = max(0.0, (upload_total - upload_sent) / upload_speed)
+                    lines.append(f"سرعة الرفع: {upload_speed / (1024 ** 2):.2f} MB/s")
+                    lines.append("الوقت المتبقي التقريبي: " + self._duration(remaining))
+            else:
+                lines.append("جارٍ تجهيز اتصال الرفع…")
+            lines.append("الوقت المنقضي: " + self._duration(elapsed))
+            return "\n".join(lines)
 
         lines = ["NOVA 🎬 | جاري تحميل المصدر"]
         if expected and expected > 0:
