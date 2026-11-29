@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 LOG = logging.getLogger("nova")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 ALLOWED_RAW = os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
+ADMIN_RAW = os.environ.get("TELEGRAM_ADMIN_USER_IDS") or ALLOWED_RAW.split(",")[0].strip()
 CLOUD_API_BASE_URL = "https://api.telegram.org"
 API_BASE_URL = os.environ.get("TELEGRAM_API_BASE_URL", CLOUD_API_BASE_URL).rstrip("/")
 LOCAL_API_MODE = os.environ.get("TELEGRAM_LOCAL_API", "false").strip().lower() in (
@@ -45,6 +46,11 @@ MEGA_HOSTS = {"mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz"}
 
 def allowed_ids():
     return {int(item.strip()) for item in ALLOWED_RAW.split(",") if item.strip().isdigit()}
+
+
+def admin_ids():
+    raw = ADMIN_RAW or ALLOWED_RAW.split(",")[0].strip()
+    return {int(item.strip()) for item in raw.split(",") if item.strip().isdigit()}
 
 
 def parse_mega_file_url(value):
@@ -272,6 +278,38 @@ def finish_job(job_id, succeeded):
             (time.time() - 7 * 24 * 60 * 60,),
         )
         connection.commit()
+    finally:
+        connection.close()
+
+
+def queue_stats():
+    """Return aggregate queue outcomes and disk usage without exposing user data."""
+    connection = queue_connection()
+    try:
+        counts = {
+            row["status"]: row["count"]
+            for row in connection.execute(
+                "SELECT status, COUNT(*) AS count FROM queue_jobs GROUP BY status"
+            ).fetchall()
+        }
+        cancelled = connection.execute(
+            "SELECT COUNT(*) FROM queue_cancellations"
+        ).fetchone()[0]
+        users = connection.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM queue_jobs"
+        ).fetchone()[0]
+        total = connection.execute(
+            "SELECT COUNT(*) FROM queue_jobs"
+        ).fetchone()[0]
+        return {
+            "pending": counts.get("pending", 0),
+            "processing": counts.get("processing", 0),
+            "completed": counts.get("completed", 0),
+            "failed": max(0, counts.get("failed", 0) - cancelled),
+            "cancelled": cancelled,
+            "users": users,
+            "total": total,
+        }
     finally:
         connection.close()
 
@@ -1459,6 +1497,34 @@ def handle(update):
             + "و/cancel لإلغاء أقدم طلب منتظر.",
         )
         return
+    if command == "/stats":
+        if user_id not in admin_ids():
+            safe_send(chat_id, "هذا الأمر مخصص لمشرفي NOVA.")
+            return
+        try:
+            stats = queue_stats()
+            disk = shutil.disk_usage(WORKDIR)
+        except (OSError, sqlite3.Error):
+            LOG.exception("Could not read NOVA admin statistics")
+            safe_send(chat_id, "تعذّر قراءة إحصائيات NOVA حاليًا.")
+            return
+        gib = 1024 ** 3
+        message_text = (
+            "إحصائيات NOVA 📊\n"
+            + "إجمالي الطلبات المحفوظة: " + str(stats["total"]) + "\n"
+            + "مستخدمون في السجل: " + str(stats["users"]) + "\n"
+            + "قيد التنفيذ: " + str(stats["processing"]) + "\n"
+            + "في الانتظار: " + str(stats["pending"]) + "\n"
+            + "مكتملة: " + str(stats["completed"]) + "\n"
+            + "فاشلة: " + str(stats["failed"]) + "\n"
+            + "ملغاة: " + str(stats["cancelled"]) + "\n\n"
+            + "مساحة التخزين المستخدمة: " + f"{disk.used / gib:.2f} GiB" + "\n"
+            + "المساحة المتاحة: " + f"{disk.free / gib:.2f} GiB" + "\n"
+            + "السعة الإجمالية: " + f"{disk.total / gib:.2f} GiB"
+        )
+        safe_send(chat_id, message_text)
+        return
+
     if command == "/queue":
         jobs = user_queue_snapshot(user_id)
         if not jobs:

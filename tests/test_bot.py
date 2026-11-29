@@ -503,6 +503,51 @@ class SecurityTests(unittest.TestCase):
             }})
         self.assertIn("طريقة الاستخدام", notify.call_args.args[1])
 
+    def test_admin_stats_reports_queue_counts_and_disk_usage(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(bot, "QUEUE_DB_PATH", Path(directory) / "queue.sqlite3"), \
+             patch.object(bot, "WORKDIR", Path(directory)), \
+             patch.object(bot, "ALLOWED_RAW", "10,20"), \
+             patch.object(bot, "ADMIN_RAW", "10"), \
+             patch.object(bot, "safe_send") as notify:
+            bot.init_queue_db()
+            done = bot.enqueue_job(1, 10, 10, "https://x.com/a/status/1234567890")
+            bot.claim_next_job()
+            bot.finish_job(done["job_id"], True)
+            pending = bot.enqueue_job(2, 20, 20, "https://x.com/b/status/1234567891")
+            bot.cancel_pending_job(20, pending["job_id"])
+            failed = bot.enqueue_job(3, 20, 20, "https://x.com/b/status/1234567892")
+            bot.claim_next_job()
+            bot.finish_job(failed["job_id"], False)
+
+            bot.handle({"message": {
+                "from": {"id": 10}, "chat": {"id": 10, "type": "private"},
+                "text": "/stats",
+            }})
+            output = notify.call_args.args[1]
+            self.assertIn("مكتملة: 1", output)
+            self.assertIn("فاشلة: 1", output)
+            self.assertIn("ملغاة: 1", output)
+            self.assertIn("المساحة المتاحة", output)
+
+    def test_admin_defaults_to_first_allowed_user_when_admin_env_is_empty(self):
+        with patch.object(bot, "ALLOWED_RAW", "10,20"), patch.object(bot, "ADMIN_RAW", ""):
+            self.assertEqual(bot.admin_ids(), {10})
+
+    def test_non_admin_cannot_access_stats(self):
+        with patch.object(bot, "ALLOWED_RAW", "10,20"), \
+             patch.object(bot, "ADMIN_RAW", "10"), \
+             patch.object(bot, "safe_send") as notify, \
+             patch.object(bot, "queue_stats") as stats:
+            bot.handle({"message": {
+                "from": {"id": 20}, "chat": {"id": 20, "type": "private"},
+                "text": "/stats",
+            }})
+        self.assertIn("مخصص لمشرفي", notify.call_args.args[1])
+        stats.assert_not_called()
+
     def test_queue_enforces_global_and_per_user_limits(self):
         import tempfile
         from pathlib import Path
