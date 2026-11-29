@@ -1410,12 +1410,14 @@ class ProgressReporter:
         self.folder = folder
         self.message_id = None
         self.stage = "download"
+        self.stage_started = self.started if hasattr(self, "started") else time.monotonic()
         self.total_bytes = None
         self.upload_sent = 0
         self.upload_total = None
         self.upload_started = None
         self.upload_speed = 0.0
         self.started = time.monotonic()
+        self.stage_started = self.started
         self.last_edit = 0.0
         self.stop_event = threading.Event()
         self.thread = None
@@ -1447,6 +1449,9 @@ class ProgressReporter:
     def set_stage(self, stage):
         with self.lock:
             self.stage = stage
+            self.stage_started = time.monotonic()
+        if stage == "upload" and LOCAL_API_MODE:
+            LOG.info("Local Bot API upload submitted (file_uri=true); byte-level progress is unavailable")
         self.update(force=True)
 
     def start(self):
@@ -1478,6 +1483,7 @@ class ProgressReporter:
         size = self._folder_size()
         with self.lock:
             stage = self.stage
+            stage_started = self.stage_started
             expected = self.total_bytes
             upload_sent = self.upload_sent
             upload_total = self.upload_total
@@ -1492,9 +1498,13 @@ class ProgressReporter:
         if stage == "upload":
             lines = ["NOVA 🎬 | جاري الإرسال إلى تيليجرام"]
             if LOCAL_API_MODE:
+                stage_elapsed = max(0.0, time.monotonic() - stage_started)
+                timeout_left = max(0, int(UPLOAD_TIMEOUT - stage_elapsed))
                 lines.append(f"حجم الملف: {size / (1024 ** 2):.1f} MB")
-                lines.append("يستخدم NOVA مسار الملف المحلي الآمن لدعم الملفات الكبيرة.")
-                lines.append("لا يوفر هذا المسار قياسًا مباشرًا لبايتات الرفع.")
+                lines.append("الحالة: خادم Telegram المحلي يعالج الملف من القرص.")
+                lines.append("تحديث الحالة مستمر، لكن مسار file:// لا يكشف عدد البايتات المقروءة.")
+                lines.append("الوقت منذ بدء الإرسال: " + self._duration(stage_elapsed))
+                lines.append("المهلة المتبقية: " + self._duration(timeout_left))
             elif upload_total and upload_started is not None:
                 percent = min(100.0, upload_sent * 100.0 / upload_total)
                 filled = min(10, max(0, int(percent // 10)))

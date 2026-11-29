@@ -767,5 +767,22 @@ class UploadProgressTests(unittest.TestCase):
         self.assertGreaterEqual(len(progress), 2)
 
 
+class LocalUploadStatusTests(unittest.TestCase):
+    def test_local_upload_status_reports_server_processing_and_timeout(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(bot, "message", return_value={"message_id": 99}), \
+                 patch.object(bot, "LOCAL_API_MODE", True), \
+                 patch.object(bot, "UPLOAD_TIMEOUT", 1800):
+                reporter = bot.ProgressReporter(10, Path(directory))
+                reporter.set_stage("upload")
+            output = reporter._text()
+        self.assertIn("خادم Telegram المحلي يعالج الملف من القرص", output)
+        self.assertIn("لا يكشف عدد البايتات المقروءة", output)
+        self.assertIn("الوقت منذ بدء الإرسال:", output)
+        self.assertIn("المهلة المتبقية:", output)
+
+
 if __name__ == "__main__":
     unittest.main()
