@@ -140,6 +140,17 @@ def init_queue_db():
             "CREATE INDEX IF NOT EXISTS queue_jobs_user_status "
             "ON queue_jobs(user_id, status, id)"
         )
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS queue_cancellations (
+                job_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                cancelled_at REAL NOT NULL
+            )
+        """)
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS queue_cancellations_retention "
+            "ON queue_cancellations(cancelled_at)"
+        )
         connection.execute(
             "UPDATE queue_jobs SET status='pending', started_at=NULL "
             "WHERE status='processing'"
@@ -147,6 +158,14 @@ def init_queue_db():
         connection.execute(
             "DELETE FROM queue_jobs WHERE status IN ('completed', 'failed') "
             "AND finished_at < ?",
+            (time.time() - 7 * 24 * 60 * 60,),
+        )
+        connection.execute(
+            "DELETE FROM queue_cancellations WHERE cancelled_at < ?",
+            (time.time() - 7 * 24 * 60 * 60,),
+        )
+        connection.execute(
+            "DELETE FROM queue_cancellations WHERE cancelled_at < ?",
             (time.time() - 7 * 24 * 60 * 60,),
         )
         connection.commit()
@@ -253,6 +272,69 @@ def finish_job(job_id, succeeded):
             (time.time() - 7 * 24 * 60 * 60,),
         )
         connection.commit()
+    finally:
+        connection.close()
+
+
+def cancel_pending_job(user_id, job_id=None):
+    """Cancel only this user's pending job; a processing job cannot be interrupted."""
+    connection = queue_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if job_id is None:
+            row = connection.execute(
+                "SELECT id, status FROM queue_jobs "
+                "WHERE user_id=? AND status='pending' ORDER BY id LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if row is None:
+                active = connection.execute(
+                    "SELECT id FROM queue_jobs "
+                    "WHERE user_id=? AND status='processing' ORDER BY id LIMIT 1",
+                    (user_id,),
+                ).fetchone()
+                connection.commit()
+                if active:
+                    return {"cancelled": False, "reason": "processing",
+                            "job_id": active["id"]}
+                return {"cancelled": False, "reason": "no_pending"}
+        else:
+            row = connection.execute(
+                "SELECT id, status FROM queue_jobs WHERE id=? AND user_id=?",
+                (job_id, user_id),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return {"cancelled": False, "reason": "not_found"}
+            if row["status"] == "processing":
+                connection.commit()
+                return {"cancelled": False, "reason": "processing",
+                        "job_id": row["id"]}
+            if row["status"] != "pending":
+                connection.commit()
+                return {"cancelled": False, "reason": "not_pending",
+                        "job_id": row["id"]}
+
+        now = time.time()
+        updated = connection.execute(
+            "UPDATE queue_jobs SET status='failed', finished_at=? "
+            "WHERE id=? AND user_id=? AND status='pending'",
+            (now, row["id"], user_id),
+        )
+        if updated.rowcount != 1:
+            connection.rollback()
+            return {"cancelled": False, "reason": "not_pending",
+                    "job_id": row["id"]}
+        connection.execute(
+            "INSERT OR REPLACE INTO queue_cancellations (job_id, user_id, cancelled_at) "
+            "VALUES (?, ?, ?)",
+            (row["id"], user_id, now),
+        )
+        connection.commit()
+        return {"cancelled": True, "job_id": row["id"]}
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
@@ -1371,9 +1453,10 @@ def handle(update):
     if command in ("/start", "/help"):
         safe_send(
             chat_id,
-            "NOVA Bot 🎬\nأرسل رابط YouTube أو SoundCloud أو فيديو X عام. "
+            "NOVA Bot 🎬\nأرسل رابط YouTube أو SoundCloud أو فيديو X أو MEGA عام. "
             + "حد الملف: " + str(MAX_MB) + " MB. "
-            + "يعمل NOVA على طلب واحد في كل مرة، ويمكنك متابعة دورك بالأمر /queue.",
+            + "يعمل NOVA على طلب واحد في كل مرة. استخدم /queue لمتابعة طلباتك "
+            + "و/cancel لإلغاء أقدم طلب منتظر.",
         )
         return
     if command == "/queue":
@@ -1384,10 +1467,48 @@ def handle(update):
         lines = ["طلباتك النشطة في NOVA:"]
         for job in jobs:
             if job["status"] == "processing":
-                lines.append("• طلب قيد التنفيذ الآن.")
+                lines.append("• الطلب #" + str(job["job_id"]) + ": قيد التنفيذ الآن.")
             else:
-                lines.append("• طلب في الانتظار. ترتيبك الحالي: #" + str(job["position"]))
+                lines.append(
+                    "• الطلب #" + str(job["job_id"])
+                    + ": انتظار، ترتيبك الحالي #" + str(job["position"]) + "."
+                )
+        lines.append("لإلغاء أقدم طلب منتظر أرسل /cancel، أو /cancel رقم_الطلب.")
         safe_send(chat_id, "\n".join(lines))
+        return
+    if command == "/cancel":
+        parts = text.strip().split()
+        if len(parts) == 1:
+            target_job_id = None
+        elif len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0:
+            target_job_id = int(parts[1])
+        else:
+            safe_send(chat_id, "طريقة الاستخدام: /cancel أو /cancel رقم_الطلب")
+            return
+        try:
+            result = cancel_pending_job(user_id, target_job_id)
+        except sqlite3.Error:
+            LOG.exception("Could not cancel queued request")
+            safe_send(chat_id, "تعذّر إلغاء الطلب الآن. حاول مرة أخرى.")
+            return
+        if result["cancelled"]:
+            safe_send(
+                chat_id,
+                "تم إلغاء الطلب #" + str(result["job_id"])
+                + " من قائمة الانتظار. أرسل /queue لتحديث ترتيب طلباتك.",
+            )
+        elif result["reason"] == "processing":
+            safe_send(
+                chat_id,
+                "الطلب #" + str(result["job_id"])
+                + " بدأ تنفيذه بالفعل، ولا يمكن إلغاؤه بعد بدء التنزيل.",
+            )
+        elif result["reason"] == "not_found":
+            safe_send(chat_id, "لم أجد طلبًا بهذا الرقم ضمن طلباتك.")
+        elif result["reason"] == "not_pending":
+            safe_send(chat_id, "هذا الطلب لم يعد في الانتظار، لذلك لا يمكن إلغاؤه.")
+        else:
+            safe_send(chat_id, "لا توجد لديك طلبات منتظرة لإلغائها.")
         return
 
     url = extract_url(text)
