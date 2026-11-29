@@ -693,6 +693,34 @@ class UploadProgressTests(unittest.TestCase):
         self.assertIn("سرعة الرفع:", output)
         self.assertIn("الوقت المتبقي التقريبي:", output)
 
+    def test_local_mode_video_uses_shared_file_uri_upload(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.mp4"
+            path.write_bytes(b"video-data")
+            with patch.object(bot, "LOCAL_API_MODE", True), \
+                 patch.object(bot, "_send_local_file", return_value={"message_id": 7}) as local_send, \
+                 patch.object(bot, "_send_multipart_upload") as multipart:
+                result = bot.send_video(10, path)
+        self.assertEqual(result, {"message_id": 7})
+        local_send.assert_called_once_with(10, path, "sendDocument", "document")
+        multipart.assert_not_called()
+
+    def test_local_mode_audio_uses_shared_file_uri_upload(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.mp3"
+            path.write_bytes(b"audio-data")
+            with patch.object(bot, "LOCAL_API_MODE", True), \
+                 patch.object(bot, "_send_local_file", return_value={"message_id": 8}) as local_send, \
+                 patch.object(bot, "_send_multipart_upload") as multipart:
+                result = bot.send_audio(10, path)
+        self.assertEqual(result, {"message_id": 8})
+        local_send.assert_called_once_with(10, path, "sendAudio", "audio")
+        multipart.assert_not_called()
+
     def test_multipart_upload_reports_bytes_as_they_are_sent(self):
         import tempfile
         from pathlib import Path

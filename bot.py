@@ -1347,10 +1347,13 @@ def send_video(chat_id, path):
     started = time.monotonic()
     size = path.stat().st_size
     try:
-        result = _send_multipart_upload(
-            chat_id, path, "sendDocument", "document",
-            "nova" + path.suffix.lower(), "application/octet-stream",
-        )
+        if LOCAL_API_MODE:
+            result = _send_local_file(chat_id, path, "sendDocument", "document")
+        else:
+            result = _send_multipart_upload(
+                chat_id, path, "sendDocument", "document",
+                "nova" + path.suffix.lower(), "application/octet-stream",
+            )
         elapsed = max(time.monotonic() - started, 0.001)
         LOG.info("Telegram video upload complete (bytes=%d, seconds=%.2f, Mbps=%.2f, api=%s)",
                  size, elapsed, size * 8 / elapsed / 1_000_000,
@@ -1368,9 +1371,12 @@ def send_audio(chat_id, path):
     started = time.monotonic()
     size = path.stat().st_size
     try:
-        result = _send_multipart_upload(
-            chat_id, path, "sendAudio", "audio", "nova.mp3", "audio/mpeg",
-        )
+        if LOCAL_API_MODE:
+            result = _send_local_file(chat_id, path, "sendAudio", "audio")
+        else:
+            result = _send_multipart_upload(
+                chat_id, path, "sendAudio", "audio", "nova.mp3", "audio/mpeg",
+            )
         elapsed = max(time.monotonic() - started, 0.001)
         LOG.info("Telegram audio upload complete (bytes=%d, seconds=%.2f, Mbps=%.2f, api=%s)",
                  size, elapsed, size * 8 / elapsed / 1_000_000,
@@ -1485,7 +1491,11 @@ class ProgressReporter:
 
         if stage == "upload":
             lines = ["NOVA 🎬 | جاري الإرسال إلى تيليجرام"]
-            if upload_total and upload_started is not None:
+            if LOCAL_API_MODE:
+                lines.append(f"حجم الملف: {size / (1024 ** 2):.1f} MB")
+                lines.append("يستخدم NOVA مسار الملف المحلي الآمن لدعم الملفات الكبيرة.")
+                lines.append("لا يوفر هذا المسار قياسًا مباشرًا لبايتات الرفع.")
+            elif upload_total and upload_started is not None:
                 percent = min(100.0, upload_sent * 100.0 / upload_total)
                 filled = min(10, max(0, int(percent // 10)))
                 lines.append("[" + "█" * filled + "░" * (10 - filled) + f"] {percent:.1f}%")
