@@ -676,5 +676,67 @@ class SecurityTests(unittest.TestCase):
             notify.assert_called_once()
 
 
+class UploadProgressTests(unittest.TestCase):
+    def test_progress_reporter_formats_measured_upload_percentage_speed_and_eta(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(bot, "message", return_value={"message_id": 99}):
+                reporter = bot.ProgressReporter(10, Path(directory))
+            reporter.set_stage("upload")
+            reporter.set_upload_progress(5 * 1024 * 1024, 10 * 1024 * 1024,
+                                         time.monotonic() - 2, force=True)
+            output = reporter._text()
+        self.assertIn("50.0%", output)
+        self.assertIn("تم رفع: 5.0 / 10.0 MB", output)
+        self.assertIn("سرعة الرفع:", output)
+        self.assertIn("الوقت المتبقي التقريبي:", output)
+
+    def test_multipart_upload_reports_bytes_as_they_are_sent(self):
+        import tempfile
+        from pathlib import Path
+
+        class Response:
+            status = 200
+            def read(self, size):
+                return b'{"ok":true,"result":{"message_id":123}}'
+
+        class Connection:
+            def __init__(self):
+                self.sent = []
+                self.headers = {}
+            def putrequest(self, *args):
+                self.request = args
+            def putheader(self, key, value):
+                self.headers[key] = value
+            def endheaders(self):
+                pass
+            def send(self, data):
+                self.sent.append(data)
+            def getresponse(self):
+                return Response()
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.mp4"
+            path.write_bytes(b"x" * (300 * 1024))
+            connection = Connection()
+            progress = []
+            with patch.object(bot, "_api_connection", return_value=(connection, "")), \
+                 patch.object(bot, "TOKEN", "123:test"), \
+                 patch.object(bot, "set_upload_progress",
+                              side_effect=lambda sent, total, started, force=False:
+                              progress.append((sent, total, force))):
+                result = bot._send_multipart_upload(
+                    10, path, "sendDocument", "document",
+                    "sample.mp4", "application/octet-stream",
+                )
+        self.assertEqual(result, {"message_id": 123})
+        self.assertTrue(any(sent == 300 * 1024 and total == 300 * 1024 and force
+                            for sent, total, force in progress))
+        self.assertGreaterEqual(len(progress), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
