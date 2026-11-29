@@ -66,6 +66,7 @@ NOVA stores accepted requests in a SQLite database at `/downloads/.nova-queue.sq
 - One worker processes one download/upload at a time, in FIFO order.
 - The default queue admits up to 20 active jobs globally and up to 5 active jobs per user. The currently processing job counts toward both limits.
 - Users can send `/queue` to see their own active requests and current positions.
+- Admins can send `/stats` to see aggregate queue outcomes, user count and `/downloads` disk usage. Admins are configured with `TELEGRAM_ADMIN_USER_IDS` (defaults to the first allowed user ID); non-admin users receive no statistics.
 - Users can send `/cancel` to cancel their oldest pending request, or `/cancel JOB_ID` to cancel a specific pending request they own. A request already marked `processing` cannot be cancelled, and users cannot inspect or cancel another user's jobs.
 - Cancellation events are stored separately from queue job status so the existing job-state schema remains compatible; cancellation records follow the same seven-day retention window.
 - The queue is private to each user's Telegram account; other users' URLs and jobs are not shown.
