@@ -11,14 +11,16 @@ Official Telegram bot: **[@NovaOrbitDLBot](https://t.me/NovaOrbitDLBot)**. This 
 - YouTube extraction through the same NewPipeExtractor v0.26.5 library used by NOVADownloader Android; SoundCloud uses `yt-dlp`.
 - Public MEGA file links (`mega.nz/file/...#KEY`) are supported without a MEGA account: NOVA reads the full link, streams and decrypts the file to disk, verifies MEGA's file MAC, then sends it through the Local Bot API. Folder links and account-only/private files are not supported.
 - Ordinary public X posts use the same FxTwitter/vxTwitter public metadata fallback as the NOVA Android app, validating `video.twimg.com` MP4/HLS URLs before download. X Broadcast replays use a separate bounded HLS path.
-- Ended X Broadcast replays use a dedicated HLS path, prefer up to 480p, enforce the 45 MiB temporary/final output ceiling, and upload as MP4 documents. Ordinary X posts continue through the standard extractor.
-- YouTube selects a compatible MP4 stream at or below 720p, preferring separate video + M4A audio and merging with FFmpeg without re-encoding. A progressive MP4 fallback is used when needed.
+- Ended X Broadcast replays use a dedicated HLS path, prefer up to 480p, enforce the 45 MiB temporary/final output ceiling, and upload as MP4. Ordinary X posts continue through the standard extractor.
+- YouTube and X links show **480p / 720p / MP3** buttons. SoundCloud is always MP3 and MEGA files are sent as stored.
+- Videos play inside Telegram, including on iPhone, when they use H.264 or HEVC with AAC or MP3 audio. Other files are sent as documents.
+- YouTube selects a compatible MP4 stream at or below the chosen height, preferring separate video + M4A audio and merging with FFmpeg without re-encoding. A progressive MP4 fallback is used when needed.
 - Up to 720p where available, one active download/upload at a time. Local Bot API mode starts with a 1 GiB (1024 MiB) configurable file cap; the Local Bot API itself supports files up to 2000 MB.
 - Temporary download files are deleted after each task. No user-provided cookies, account logins, DRM bypass or arbitrary-domain fetching.
 - Non-root NOVA worker and private Local Bot API service on an internal Docker network. Downloads use a persistent disk volume shared with the API service; the API service is not published on a public host port.
 - Unit tests, CI, and no tokens stored in Git.
 
-**Scope:** Direct MP4 from arbitrary sites, MEGA folder links, Witanime, playlists and interactive quality selection are **not yet implemented**. The Local Bot API is included for large uploads; it does not expand the list of supported media extractors. The initial bot does **not** expose the whole Android NOVA feature set. Downloads should be limited to content you have permission to save.
+**Scope:** Direct MP4 from arbitrary sites, MEGA folder links, Witanime, and playlists are **not yet implemented**. The Local Bot API is included for large uploads; it does not expand the list of supported media extractors. The initial bot does **not** expose the whole Android NOVA feature set. Downloads should be limited to content you have permission to save.
 
 ## Setup on Ubuntu (ARM64 supported)
 
@@ -63,6 +65,7 @@ The MEGA engine streams encrypted bytes to disk, decrypts them in bounded chunks
 
 NOVA stores accepted requests in a SQLite database at `/downloads/.nova-queue.sqlite3`, on the persistent Docker volume shared with the Local Bot API. Requests are inserted before their Telegram update offset is advanced. If the database is temporarily unavailable, that update is not acknowledged and Telegram can redeliver it.
 
+- A link waiting for a quality choice is stored for up to 24 hours and does not count toward the queue limits. Only the user who sent it can choose. It is removed once queued; expired links are purged when the next link arrives.
 - One worker processes one download/upload at a time, in FIFO order.
 - The default queue admits up to 20 active jobs globally and up to 5 active jobs per user. The currently processing job counts toward both limits.
 - Users can send `/queue` to see their own active requests and current positions.
