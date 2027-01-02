@@ -611,7 +611,7 @@ class SecurityTests(unittest.TestCase):
     def test_queue_db_failure_does_not_acknowledge_update(self):
         with patch.object(bot, "ALLOWED_RAW", "10"), \
              patch.object(bot, "safe_send"), \
-             patch.object(bot, "enqueue_job", side_effect=__import__("sqlite3").OperationalError("busy")):
+             patch.object(bot, "save_quality_request", side_effect=__import__("sqlite3").OperationalError("busy")):
             result = bot.handle({"update_id": 9, "message": {
                 "from": {"id": 10}, "chat": {"id": 10, "type": "private"},
                 "text": "https://x.com/a/status/1234567890",

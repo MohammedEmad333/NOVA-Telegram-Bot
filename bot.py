@@ -41,6 +41,10 @@ MAX_QUEUE_SIZE = int(os.environ.get("MAX_QUEUE_SIZE", "20"))
 MAX_QUEUE_PER_USER = int(os.environ.get("MAX_QUEUE_PER_USER", "5"))
 URL_RE = re.compile(r"https?://[^\s<>]+", re.I)
 SUPPORTED = ("youtube.com", "youtu.be", "youtube-nocookie.com", "soundcloud.com", "x.com", "twitter.com")
+QUALITIES = {"480": "480p", "720": "720p", "mp3": "MP3"}
+DEFAULT_QUALITY = "720"
+QUALITY_REQUEST_TTL = 24 * 60 * 60
+CALLBACK_RE = re.compile(r"q:([0-9]{1,18}):(480|720|mp3)")
 MEGA_HOSTS = {"mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz"}
 
 
@@ -146,6 +150,18 @@ def init_queue_db():
             "CREATE INDEX IF NOT EXISTS queue_jobs_user_status "
             "ON queue_jobs(user_id, status, id)"
         )
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(queue_jobs)")}
+        if "quality" not in columns:
+            connection.execute("ALTER TABLE queue_jobs ADD COLUMN quality TEXT")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS quality_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                update_id INTEGER NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+        """)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS queue_cancellations (
                 job_id INTEGER PRIMARY KEY,
@@ -185,7 +201,49 @@ def init_queue_db():
         LOG.warning("Could not restrict queue database permissions")
 
 
-def enqueue_job(update_id, user_id, chat_id, url):
+def save_quality_request(update_id, user_id, url):
+    """Keep a link until its quality is chosen; button data is too small to hold a URL."""
+    connection = queue_connection()
+    try:
+        now = time.time()
+        connection.execute("DELETE FROM quality_requests WHERE created_at < ?",
+                           (now - QUALITY_REQUEST_TTL,))
+        connection.execute(
+            "INSERT OR IGNORE INTO quality_requests (update_id, user_id, url, created_at) "
+            "VALUES (?, ?, ?, ?)", (update_id, user_id, url, now),
+        )
+        row = connection.execute(
+            "SELECT id FROM quality_requests WHERE update_id=?", (update_id,)
+        ).fetchone()
+        connection.commit()
+        return row["id"]
+    finally:
+        connection.close()
+
+
+def quality_request_url(request_id, user_id):
+    """Return the link only to the user who sent it, and only while it is fresh."""
+    connection = queue_connection()
+    try:
+        row = connection.execute(
+            "SELECT url FROM quality_requests WHERE id=? AND user_id=? AND created_at >= ?",
+            (request_id, user_id, time.time() - QUALITY_REQUEST_TTL),
+        ).fetchone()
+        return row["url"] if row else None
+    finally:
+        connection.close()
+
+
+def delete_quality_request(request_id):
+    connection = queue_connection()
+    try:
+        connection.execute("DELETE FROM quality_requests WHERE id=?", (request_id,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def enqueue_job(update_id, user_id, chat_id, url, quality=None):
     """Persist a request before acknowledging its Telegram update."""
     connection = queue_connection()
     try:
@@ -217,9 +275,9 @@ def enqueue_job(update_id, user_id, chat_id, url):
 
         cursor = connection.execute(
             "INSERT INTO queue_jobs "
-            "(update_id, user_id, chat_id, url, status, created_at) "
-            "VALUES (?, ?, ?, ?, 'pending', ?)",
-            (update_id, user_id, chat_id, url, time.time()),
+            "(update_id, user_id, chat_id, url, quality, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+            (update_id, user_id, chat_id, url, quality, time.time()),
         )
         job_id = cursor.lastrowid
         processing_count = connection.execute(
@@ -245,7 +303,7 @@ def claim_next_job():
     try:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
-            "SELECT id, update_id, user_id, chat_id, url FROM queue_jobs "
+            "SELECT id, update_id, user_id, chat_id, url, quality FROM queue_jobs "
             "WHERE status='pending' ORDER BY id LIMIT 1"
         ).fetchone()
         if row is None:
@@ -472,13 +530,26 @@ def api_call(method, params=None, timeout=45, base_url=None):
     return result.get("result")
 
 
-def message(chat_id, text):
-    return api_call("sendMessage", {"chat_id": chat_id, "text": text})
+def message(chat_id, text, reply_markup=None):
+    params = {"chat_id": chat_id, "text": text}
+    if reply_markup is not None:
+        params["reply_markup"] = reply_markup
+    return api_call("sendMessage", params)
 
 
-def safe_send(chat_id, text):
+def safe_api(method, params):
+    """Best-effort interface update; the durable queue never depends on it."""
     try:
-        message(chat_id, text)
+        api_call(method, params, timeout=15)
+    except TelegramApiError as exc:
+        LOG.warning("%s failed: Telegram HTTP %d", method, exc.status)
+    except (OSError, RuntimeError, ValueError) as exc:
+        LOG.warning("%s failed: %s", method, type(exc).__name__)
+
+
+def safe_send(chat_id, text, reply_markup=None):
+    try:
+        message(chat_id, text, reply_markup)
     except TelegramApiError as exc:
         LOG.warning("Message failed: Telegram HTTP %d", exc.status)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -743,15 +814,19 @@ def download_mega(url, folder):
                 pass
 
 
-def download_youtube(url, folder):
+def download_youtube(url, folder, quality=DEFAULT_QUALITY):
     """Resolve YouTube streams with the same NewPipeExtractor version used by NOVA Android."""
+    audio_only = quality == "mp3"
     command = [
         "java", "-cp", "/opt/nova-extractor/lib/*", "NovaExtractor", url,
+        "audio" if audio_only else quality,
     ]
     try:
         result = subprocess.run(
             command, cwd=str(folder), stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=120, check=False, text=True,
+            # Without this the extractor assumes the 45 MiB cloud limit.
+            env={**os.environ, "MAX_VIDEO_BYTES": str(MAX_BYTES)},
         )
     except subprocess.TimeoutExpired:
         raise ValueError("انتهت مهلة تحليل YouTube. جرّب مرة أخرى لاحقًا.")
@@ -772,15 +847,16 @@ def download_youtube(url, folder):
             "source_rate_limited": "YouTube فرض حدًا مؤقتًا على الطلبات. انتظر قليلًا قبل المحاولة.",
             "source_forbidden": "YouTube رفض طلب الوصول إلى مسار الفيديو.",
             "no_compatible_stream_under_limit": f"لم نجد جودة MP4 متوافقة ضمن حد {MAX_MB} MB.",
+            "no_audio_under_limit": f"لم نجد مسار صوت متوافقًا ضمن حد {MAX_MB} MB.",
             "extractor_error": "NewPipe لم يتمكن من استخراج بيانات الفيديو. نحتاج رمز الخطأ التفصيلي من السجل.",
             "youtube_unavailable": "الفيديو غير متاح عبر NewPipe من هذا السيرفر.",
         }
         raise ValueError(messages.get(reason, "تعذّر استخراج الفيديو من YouTube."))
     video_url = metadata.get("video_url")
     audio_url = metadata.get("audio_url")
-    if not video_url or not permitted_media_url(video_url):
+    if not audio_only and (not video_url or not permitted_media_url(video_url)):
         raise ValueError("لم يتم العثور على رابط فيديو صالح.")
-    if audio_url and not permitted_media_url(audio_url):
+    if (audio_only or audio_url) and not permitted_media_url(audio_url):
         raise ValueError("لم يتم العثور على رابط صوت صالح.")
     estimated = int(metadata.get("video_bytes") or 0) + int(metadata.get("audio_bytes") or 0)
     if estimated > 0:
@@ -791,6 +867,8 @@ def download_youtube(url, folder):
     video_path = folder / "nova-video.mp4"
     audio_path = folder / "nova-audio.m4a"
     output_path = folder / "nova.mp4"
+
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT
 
     def fetch_stream(stream_url, destination, remaining):
         request = Request(stream_url, headers={
@@ -804,6 +882,8 @@ def download_youtube(url, folder):
                 chunk = response.read(256 * 1024)
                 if not chunk:
                     break
+                if time.monotonic() > deadline:
+                    raise ValueError("انتهت مهلة التحميل. جرّب فيديو أقصر.")
                 written += len(chunk)
                 if written > remaining:
                     raise ValueError("حجم مسار الفيديو تجاوز الحد المسموح.")
@@ -811,6 +891,10 @@ def download_youtube(url, folder):
         if written == 0:
             raise ValueError("أعاد مصدر الفيديو ملفًا فارغًا.")
         return written
+
+    if audio_only:
+        fetch_stream(audio_url, audio_path, MAX_BYTES)
+        return convert_to_mp3(audio_path)
 
     video_size = fetch_stream(video_url, video_path, MAX_BYTES)
     if audio_url:
@@ -822,7 +906,7 @@ def download_youtube(url, folder):
                  "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
                  "-movflags", "+faststart", "-y", str(output_path)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=90, check=False,
+                timeout=600, check=False,
             )
         except subprocess.TimeoutExpired:
             raise ValueError("انتهت مهلة دمج الصوت والفيديو.")
@@ -854,7 +938,117 @@ def permitted_media_url(value):
         return False
 
 
-def download(url, folder):
+def convert_to_mp3(path):
+    """Replace a downloaded media file with bounded MP3 audio."""
+    output = path.with_name("nova.mp3")
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-protocol_whitelist", "file", "-i", str(path),
+             "-map", "0:a:0", "-vn", "-codec:a", "libmp3lame", "-b:a", "192k",
+             "-fs", str(MAX_BYTES), "-y", str(output)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=DOWNLOAD_TIMEOUT, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("انتهت مهلة تحويل الصوت إلى MP3.") from None
+    if result.returncode or not output.is_file() or not output.stat().st_size:
+        LOG.warning("MP3 conversion failed (exit=%d)", result.returncode)
+        raise ValueError("تعذّر استخراج الصوت. قد لا يحتوي هذا الفيديو على صوت.")
+    # -fs stops writing at the limit, which would otherwise send a truncated file.
+    if output.stat().st_size >= MAX_BYTES - 64 * 1024:
+        raise ValueError(f"حجم ملف MP3 يتجاوز حد {MAX_MB} MB.")
+    path.unlink(missing_ok=True)
+    return output
+
+
+def probe_video(path):
+    """Return codec, size and duration facts, or None if this is not a readable video."""
+    if path.suffix.lower() not in (".mp4", ".m4v", ".mov", ".mkv", ".webm"):
+        return None
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+             "-show_entries", "format=duration:stream=codec_type,codec_name,codec_tag_string,"
+             "width,height,pix_fmt:stream_disposition=attached_pic:stream_side_data=rotation",
+             "-of", "json", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=False,
+        )
+        data = json.loads(result.stdout) if result.returncode == 0 else {}
+        streams = data.get("streams") or []
+        video = next((s for s in streams if s.get("codec_type") == "video"
+                      and not (s.get("disposition") or {}).get("attached_pic")), None)
+        if video is None:
+            return None
+        width, height = int(video["width"]), int(video["height"])
+        rotation = next((side.get("rotation") for side in video.get("side_data_list") or []
+                         if side.get("rotation") is not None), 0)
+        if abs(int(rotation)) % 180 == 90:
+            width, height = height, width
+        audio = {s.get("codec_name") for s in streams if s.get("codec_type") == "audio"}
+        codec = video.get("codec_name")
+        # What iPhone, Android and desktop Telegram clients decode in an MP4.
+        playable = (((codec == "h264" and video.get("pix_fmt") in ("yuv420p", "yuvj420p"))
+                     or (codec == "hevc" and video.get("codec_tag_string") == "hvc1"))
+                    and audio <= {"aac", "mp3"})
+        return {"width": width, "height": height, "playable": playable,
+                "duration": int(float((data.get("format") or {}).get("duration") or 0))}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
+def is_streamable_mp4(path):
+    """True when the MP4 index precedes the media, so playback can start early."""
+    if path.suffix.lower() != ".mp4":
+        return False
+    try:
+        end = path.stat().st_size
+        with path.open("rb") as source:
+            offset = 0
+            for _ in range(64):
+                source.seek(offset)
+                header = source.read(16)
+                if len(header) < 8:
+                    return False
+                size, kind = int.from_bytes(header[:4], "big"), header[4:8]
+                if kind in (b"moov", b"mdat"):
+                    return kind == b"moov"
+                if size == 1:
+                    size = int.from_bytes(header[8:16], "big")
+                if size < 8 or offset + size > end:
+                    return False
+                offset += size
+    except OSError:
+        pass
+    return False
+
+
+def make_streamable(path):
+    """Rewrite the container without re-encoding. Keep the original if that fails."""
+    size = path.stat().st_size
+    output = path.with_name("nova-stream.mp4")
+    try:
+        if shutil.disk_usage(path.parent).free < size + 256 * 1024 * 1024:
+            LOG.warning("Skipped streamable rewrite: not enough free disk space")
+            return path
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-protocol_whitelist", "file", "-i", str(path),
+             "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+             "-movflags", "+faststart", "-y", str(output)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600, check=False,
+        )
+        if result.returncode == 0 and 0 < output.stat().st_size <= MAX_BYTES:
+            path.unlink(missing_ok=True)
+            return output
+        LOG.warning("Streamable rewrite failed (exit=%d)", result.returncode)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        LOG.warning("Streamable rewrite failed (%s)", type(exc).__name__)
+    output.unlink(missing_ok=True)
+    return path
+
+
+def download(url, folder, quality=DEFAULT_QUALITY):
     """A bounded, one-video download. No playlists, cookies, login or custom config."""
     output = str(folder / "nova.%(ext)s")
     args = [
@@ -863,7 +1057,9 @@ def download(url, folder):
         "--socket-timeout", "20", "--retries", "2", "--fragment-retries", "2",
         "--concurrent-fragments", "4",
         "--max-filesize", str(MAX_BYTES), "--restrict-filenames",
-        "--format", "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "--format", "bestvideo+bestaudio/best",
+        # "res" is the shorter side, so portrait videos are measured correctly.
+        "--format-sort", "res:" + video_limit(quality) + ",vcodec:h264,acodec:aac",
         "--merge-output-format", "mp4",
         "--output", output, "--", url,
     ]
@@ -888,6 +1084,11 @@ def download(url, folder):
         LOG.warning("yt-dlp output exceeded configured size limit")
         raise ValueError("الفيديو أكبر من الحد المسموح للإرسال.")
     return selected
+
+
+def video_limit(quality):
+    """MP3 from a video-only source uses the smaller download."""
+    return "480" if quality == "mp3" else quality
 
 
 def x_status_id(url):
@@ -1001,7 +1202,20 @@ def _x_video_candidates(root, status_id, backup=False):
     return candidates
 
 
-def _x_post_metadata(status_id):
+def _x_short_side(candidate):
+    """Prefer the variant's own size from its URL; metadata describes the largest one."""
+    match = re.search(r"/([0-9]{2,5})x([0-9]{2,5})/", candidate[2])
+    return min(int(match.group(1)), int(match.group(2))) if match else candidate[0]
+
+
+def _x_quality_rank(candidate, limit):
+    side = _x_short_side(candidate)
+    # Largest at or below the limit, otherwise the smallest one above it.
+    return (candidate[3] == "mp4", side <= limit, side if side <= limit else -side,
+            candidate[1])
+
+
+def _x_post_metadata(status_id, limit=720):
     endpoints = (
         ("https://api.fxtwitter.com/status/" + status_id, False),
         ("https://api.vxtwitter.com/Twitter/status/" + status_id, True),
@@ -1012,12 +1226,7 @@ def _x_post_metadata(status_id):
             root = _fetch_x_public_json(endpoint)
             candidates = _x_video_candidates(root, status_id, backup)
             if candidates:
-                candidates.sort(key=lambda item: (
-                    item[3] == "mp4",
-                    item[0] <= 720 if item[0] else True,
-                    item[1],
-                    item[0],
-                ), reverse=True)
+                candidates.sort(key=lambda item: _x_quality_rank(item, limit), reverse=True)
                 return candidates
             last_error = "no_public_video"
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -1029,12 +1238,12 @@ def _x_post_metadata(status_id):
     )
 
 
-def download_x_status(url, folder):
+def download_x_status(url, folder, quality=DEFAULT_QUALITY):
     """Use the same public FxTwitter/vxTwitter metadata strategy as NOVA Android."""
     status_id = x_status_id(url)
     if not status_id:
         raise ValueError("رابط منشور X غير صالح.")
-    candidates = _x_post_metadata(status_id)
+    candidates = _x_post_metadata(status_id, int(video_limit(quality)))
     selected = next((item for item in candidates if item[3] == "mp4"), None)
     if selected:
         height, bitrate, media_url, _ = selected
@@ -1080,6 +1289,7 @@ def download_x_status(url, folder):
             "--socket-timeout", "20", "--retries", "1", "--fragment-retries", "1",
             "--concurrent-fragments", "4",
             "--max-filesize", str(MAX_BYTES), "--format", "best",
+            "--format-sort", "res:" + video_limit(quality),
             "--merge-output-format", "mp4", "--output", str(folder / "nova-x.%(ext)s"),
             "--", manifest_url,
         ]
@@ -1130,8 +1340,11 @@ def is_x_broadcast_url(url):
         return False
 
 
-def x_broadcast_download_args(url, folder):
-    """Prefer 480p replay HLS, fall back to <=720p, and cap the output."""
+def x_broadcast_download_args(url, folder, quality=None):
+    """Default to 480p replay HLS, fall back to <=720p, and cap the output."""
+    selected = "best[height<=720]/best"
+    if quality != "720":
+        selected = "best[height<=480]/" + selected
     output = str(folder / "nova-x-broadcast.%(ext)s")
     return [
         "yt-dlp", "--ignore-config", "--no-playlist", "--no-progress",
@@ -1139,7 +1352,7 @@ def x_broadcast_download_args(url, folder):
         "--socket-timeout", "20", "--retries", "1", "--fragment-retries", "1",
         "--concurrent-fragments", "4",
         "--max-filesize", str(MAX_BYTES), "--restrict-filenames",
-        "--format", "best[height<=480]/best[height<=720]/best",
+        "--format", selected,
         "--merge-output-format", "mp4",
         "--output", output, "--", url,
     ]
@@ -1172,9 +1385,9 @@ def _stop_download_process(process):
         process.wait(timeout=5)
 
 
-def download_x_broadcast(url, folder):
+def download_x_broadcast(url, folder, quality=None):
     """Download an ended X broadcast replay with a hard on-disk size guard."""
-    args = x_broadcast_download_args(url, folder)
+    args = x_broadcast_download_args(url, folder, quality)
     try:
         with tempfile.TemporaryFile(mode="w+b") as error_output:
             try:
@@ -1274,13 +1487,19 @@ def _api_connection(timeout):
     return connection, base_path
 
 
-def _send_multipart_upload(chat_id, path, method, field, filename, content_type):
+def _send_multipart_upload(chat_id, path, method, field, filename, content_type, extra=None):
     """Stream a file to the configured Bot API and report measured bytes sent."""
     boundary = "nova_boundary_8d7e6f21"
     head = (
         "--" + boundary + "\r\n"
         'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
         + str(chat_id) + "\r\n"
+        + "".join(
+            "--" + boundary + "\r\n"
+            'Content-Disposition: form-data; name="' + name + '"\r\n\r\n'
+            + (json.dumps(value) if isinstance(value, bool) else str(value)) + "\r\n"
+            for name, value in (extra or {}).items()
+        ) +
         "--" + boundary + "\r\n"
         'Content-Disposition: form-data; name="' + field + '"; filename="' + filename + '"\r\n'
         "Content-Type: " + content_type + "\r\n\r\n"
@@ -1307,7 +1526,7 @@ def _send_multipart_upload(chat_id, path, method, field, filename, content_type)
         payload = response.read(8192)
         result = json.loads(payload)
         if response.status != 200 or not result.get("ok"):
-            raise RuntimeError("Telegram upload rejected")
+            raise TelegramApiError(result.get("error_code") or response.status)
         return result.get("result")
     finally:
         conn.close()
@@ -1318,7 +1537,7 @@ def _send_multipart_cloud(chat_id, path, method, field, filename, content_type):
     return _send_multipart_upload(chat_id, path, method, field, filename, content_type)
 
 
-def _send_local_file(chat_id, path, method, field):
+def _send_local_file(chat_id, path, method, field, extra=None):
     """Ask the local Bot API container to read a shared file:// path directly."""
     resolved = path.resolve(strict=True)
     if not resolved.is_file():
@@ -1329,7 +1548,7 @@ def _send_local_file(chat_id, path, method, field):
     os.chmod(resolved, 0o640)
     return api_call(
         method,
-        {"chat_id": chat_id, field: resolved.as_uri()},
+        {"chat_id": chat_id, field: resolved.as_uri(), **(extra or {})},
         timeout=UPLOAD_TIMEOUT,
     )
 
@@ -1342,12 +1561,37 @@ def log_download_complete(source, path, started):
              source, size, elapsed, size * 8 / elapsed / 1_000_000)
 
 
-def send_video(chat_id, path):
-    """Send a video/document and log the measured upload duration."""
+def _send_inline_video(chat_id, path, info):
+    extra = {"supports_streaming": True, "width": info["width"], "height": info["height"],
+             "caption": f"{min(info['width'], info['height'])}p"}
+    if info["duration"] > 0:
+        extra["duration"] = info["duration"]
+    if LOCAL_API_MODE:
+        return _send_local_file(chat_id, path, "sendVideo", "video", extra)
+    return _send_multipart_upload(chat_id, path, "sendVideo", "video",
+                                  "nova.mp4", "video/mp4", extra)
+
+
+def send_video(chat_id, path, rewrite=True):
+    """Send a video that plays inside Telegram, or a document if it cannot."""
+    info = probe_video(path)
+    if info and info["playable"] and rewrite and not is_streamable_mp4(path):
+        path = make_streamable(path)
     started = time.monotonic()
     size = path.stat().st_size
     try:
-        if LOCAL_API_MODE:
+        result = None
+        if info and info["playable"] and path.suffix.lower() == ".mp4":
+            try:
+                result = _send_inline_video(chat_id, path, info)
+            except TelegramApiError as exc:
+                # Only an explicit rejection is retried; a timeout may still be delivered.
+                if exc.status != 400:
+                    raise
+                LOG.warning("Telegram rejected inline video; sending it as a document")
+        if result is not None:
+            pass
+        elif LOCAL_API_MODE:
             result = _send_local_file(chat_id, path, "sendDocument", "document")
         else:
             result = _send_multipart_upload(
@@ -1390,6 +1634,13 @@ def send_audio(chat_id, path):
 
 
 ACTIVE_PROGRESS = None
+
+
+def offers_quality(url):
+    """MEGA files are sent as stored and SoundCloud is always MP3."""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return not (host in MEGA_HOSTS or host == "soundcloud.com"
+                or host.endswith(".soundcloud.com"))
 
 
 def set_progress_total(total):
@@ -1569,7 +1820,7 @@ class ProgressReporter:
         self.update(force=True, final="success" if succeeded else "failed", detail=detail)
 
 
-def process_media_job(chat_id, url):
+def process_media_job(chat_id, url, quality=None):
     """Run one persisted media job, publish live progress, and clean temporary files."""
     global ACTIVE_PROGRESS
     folder = None
@@ -1597,27 +1848,30 @@ def process_media_job(chat_id, url):
         elif is_x_broadcast_url(url):
             source = "x_broadcast"
             LOG.info("Media download started (source=%s)", source)
-            file_path = download_x_broadcast(url, folder)
+            file_path = download_x_broadcast(url, folder, quality)
         elif x_status_id(url):
             source = "x_post"
             LOG.info("Media download started (source=%s)", source)
-            file_path = download_x_status(url, folder)
+            file_path = download_x_status(url, folder, quality or DEFAULT_QUALITY)
         else:
             if host == "youtube.com" or host.endswith(".youtube.com") or host == "youtu.be":
                 source = "youtube"
                 LOG.info("Media download started (source=%s)", source)
-                file_path = download_youtube(url, folder)
+                file_path = download_youtube(url, folder, quality or DEFAULT_QUALITY)
             else:
                 source = "yt_dlp"
                 LOG.info("Media download started (source=%s)", source)
-                file_path = download(url, folder)
+                file_path = download(url, folder, quality or DEFAULT_QUALITY)
 
+        if quality == "mp3" and file_path.suffix.lower() != ".mp3":
+            file_path = convert_to_mp3(file_path)
         log_download_complete(source, file_path, download_started)
         reporter.set_stage("upload")
-        if source == "soundcloud":
+        if source == "soundcloud" or quality == "mp3":
             send_audio(chat_id, file_path)
         else:
-            send_video(chat_id, file_path)
+            # MEGA files must arrive byte for byte as they were shared.
+            send_video(chat_id, file_path, rewrite=source != "mega")
         succeeded = True
         return True
     except ValueError as exc:
@@ -1654,7 +1908,7 @@ def queue_worker():
 
         LOG.info("Queue job started (job_id=%d, user_id=%d)",
                  job["id"], job["user_id"])
-        succeeded = process_media_job(job["chat_id"], job["url"])
+        succeeded = process_media_job(job["chat_id"], job["url"], job["quality"])
         while True:
             try:
                 finish_job(job["id"], succeeded)
@@ -1666,7 +1920,72 @@ def queue_worker():
                 time.sleep(2)
 
 
+def queue_reply(result):
+    """Describe an enqueue result to the user."""
+    if not result.get("accepted"):
+        if result.get("reason") == "user_limit":
+            return ("لديك بالفعل " + str(MAX_QUEUE_PER_USER)
+                    + " طلبات نشطة. انتظر اكتمال أحدها ثم أرسل طلبًا جديدًا.")
+        return "قائمة الانتظار ممتلئة حاليًا. حاول مجددًا بعد اكتمال بعض الطلبات."
+    if result["position"] == 1:
+        return "تمت إضافة طلبك إلى قائمة NOVA. أنت التالي وسيبدأ التنفيذ قريبًا. لمتابعة دورك أرسل /queue."
+    return ("تمت إضافة طلبك إلى قائمة NOVA. ترتيبك الحالي: #"
+            + str(result["position"]) + ". لمتابعة دورك أرسل /queue.")
+
+
+def handle_callback(update):
+    """Queue a saved link in the quality its sender tapped."""
+    query = update["callback_query"]
+    user_id = (query.get("from") or {}).get("id")
+    entry = query.get("message") or {}
+    chat = entry.get("chat") or {}
+    chat_id = chat.get("id")
+    if chat.get("type") != "private" or not isinstance(user_id, int):
+        return
+
+    def answer(text=None):
+        # Always answer, otherwise the tapped button keeps spinning.
+        params = {"callback_query_id": query.get("id")}
+        if text:
+            params.update(text=text, show_alert=True)
+        safe_api("answerCallbackQuery", params)
+
+    if user_id not in allowed_ids():
+        answer("هذا البوت خاص وغير متاح لهذا الحساب.")
+        return
+    match = CALLBACK_RE.fullmatch(query.get("data") or "")
+    if not match:
+        answer()
+        return
+    request_id, quality = int(match.group(1)), match.group(2)
+    try:
+        url = quality_request_url(request_id, user_id)
+        if url is None:
+            answer("تم اختيار الجودة سابقًا أو انتهت صلاحية الطلب. أرسل الرابط من جديد.")
+            return
+        result = enqueue_job(update["update_id"], user_id, chat_id, url, quality)
+        # A full queue keeps the buttons, so the same link can be tried again later.
+        if result.get("accepted") or result.get("duplicate"):
+            delete_quality_request(request_id)
+    except sqlite3.Error:
+        LOG.exception("Could not persist a quality choice")
+        return False
+    if result.get("duplicate"):
+        answer()
+        return
+    if not result.get("accepted"):
+        answer(queue_reply(result))
+        return
+    answer()
+    safe_api("editMessageText", {
+        "chat_id": chat_id, "message_id": entry.get("message_id"),
+        "text": "الجودة: " + QUALITIES[quality] + " ✅\n" + queue_reply(result),
+    })
+
+
 def handle(update):
+    if "callback_query" in update:
+        return handle_callback(update)
     entry = update.get("message") or {}
     user = entry.get("from") or {}
     chat = entry.get("chat") or {}
@@ -1688,7 +2007,8 @@ def handle(update):
     if command in ("/start", "/help"):
         safe_send(
             chat_id,
-            "NOVA Bot 🎬\nأرسل رابط YouTube أو SoundCloud أو فيديو X أو MEGA عام. "
+            "NOVA Bot 🎬\nأرسل رابط YouTube أو SoundCloud أو فيديو X أو MEGA عام، "
+            + "ثم اختر 480p أو 720p أو MP3 لفيديوهات YouTube وX. "
             + "حد الملف: " + str(MAX_MB) + " MB. "
             + "يعمل NOVA على طلب واحد في كل مرة. استخدم /queue لمتابعة طلباتك "
             + "و/cancel لإلغاء أقدم طلب منتظر.",
@@ -1783,28 +2103,21 @@ def handle(update):
         safe_send(chat_id, "تعذّر تسجيل الطلب. أعد إرسال الرابط.")
         return
     try:
+        if offers_quality(url):
+            request_id = save_quality_request(update_id, user_id, url)
+            safe_send(chat_id, "اختر الجودة 👇", {"inline_keyboard": [[
+                {"text": label, "callback_data": f"q:{request_id}:{quality}"}
+                for quality, label in QUALITIES.items()
+            ]]})
+            return
         result = enqueue_job(update_id, user_id, chat_id, url)
     except sqlite3.Error:
         LOG.exception("Could not persist incoming media request")
         safe_send(chat_id, "تعذّر حفظ طلبك في قائمة الانتظار. حاول مرة أخرى بعد قليل.")
         return False
 
-    if result.get("duplicate"):
-        return
-    if not result.get("accepted"):
-        if result.get("reason") == "user_limit":
-            safe_send(chat_id, "لديك بالفعل " + str(MAX_QUEUE_PER_USER)
-                       + " طلبات نشطة. انتظر اكتمال أحدها ثم أرسل طلبًا جديدًا.")
-        else:
-            safe_send(chat_id, "قائمة الانتظار ممتلئة حاليًا. حاول مجددًا بعد اكتمال بعض الطلبات.")
-        return
-
-    position = result["position"]
-    if position == 1:
-        safe_send(chat_id, "تمت إضافة طلبك إلى قائمة NOVA. أنت التالي وسيبدأ التنفيذ قريبًا. لمتابعة دورك أرسل /queue.")
-    else:
-        safe_send(chat_id, "تمت إضافة طلبك إلى قائمة NOVA. ترتيبك الحالي: #"
-                   + str(position) + ". لمتابعة دورك أرسل /queue.")
+    if not result.get("duplicate"):
+        safe_send(chat_id, queue_reply(result))
 
 
 def main():
@@ -1834,7 +2147,7 @@ def main():
         try:
             updates = api_call("getUpdates", {
                 "offset": offset, "timeout": 25, "limit": 10,
-                "allowed_updates": ["message"],
+                "allowed_updates": ["message", "callback_query"],
             }, timeout=35)
             errors = 0
             for update in updates:
